@@ -1,3 +1,46 @@
 language: java
-jdk:
-  - openjdk8
+dist: jammy
+
+# Upstream's config was only `jdk: openjdk8` with Travis' default `./gradlew assemble` / `./gradlew check`,
+# which cannot run this build: Gradle 9.1 drives a `compileJava25Java` source set (release 25), so the
+# daemon needs JDK 25, and ci/test.sh (upstream's real test entry point) exports BC_JDK8/11/17/21/25 so
+# prov and tls also run their per-JDK test tasks. Temurin JDKs are downloaded per job.
+# The suite is split into jobs to stay inside Travis' 50-minute job limit.
+# The pkix-jdk* jobs run the pkix and util suites on Temurin 8/11/17/21 (test8..test21 tasks
+# added by ci/seal-init.gradle); test-misc runs the remaining settings.gradle modules :test and
+# :misc with upstream's own AllTest* filter.
+env:
+  global:
+    - BC_JDK8=$HOME/jdk8
+    - BC_JDK11=$HOME/jdk11
+    - BC_JDK17=$HOME/jdk17
+    - BC_JDK21=$HOME/jdk21
+    - BC_JDK25=$HOME/jdk25
+  jobs:
+    - SEAL_LEG=pkix TEST_TASKS=":pkix:jar :util:test :pkix:test"
+    - SEAL_LEG=pkix-jdk8-11 TEST_TASKS=":util:test8 :util:test11 :pkix:test8 :pkix:test11"
+    - SEAL_LEG=pkix-jdk17-21 TEST_TASKS=":util:test17 :util:test21 :pkix:test17 :pkix:test21"
+    - SEAL_LEG=test-misc TEST_TASKS=":test:test :misc:test"
+    - SEAL_LEG=core TEST_TASKS=":core:test"
+    - SEAL_LEG=prov TEST_TASKS=":prov:test"
+    - SEAL_LEG=tls TEST_TASKS=":tls:test"
+    - SEAL_LEG=mail-pg TEST_TASKS=":mail:test :jmail:test :pg:test :pgsc:test"
+    - SEAL_LEG=mls-klog TEST_TASKS=":mls:test :tls-klog:test"
+
+before_install:
+  - for v in 8 11 17 21 25; do mkdir -p $HOME/jdk$v && curl -fsSL --retry 3 https://api.adoptium.net/v3/binary/latest/$v/ga/linux/x64/jdk/hotspot/normal/eclipse | tar xz -C $HOME/jdk$v --strip-components=1 && $HOME/jdk$v/bin/java -version || exit 1; done
+  - curl -fsSL --retry 3 https://codeload.github.com/bcgit/bc-test-data/tar.gz/refs/tags/r1rv87 | tar xz -C $TRAVIS_BUILD_DIR/..
+  - mv $TRAVIS_BUILD_DIR/../bc-test-data-r1rv87 $TRAVIS_BUILD_DIR/../bc-test-data
+  - export JAVA_HOME=$BC_JDK25
+  - export PATH=$JAVA_HOME/bin:$PATH
+  - export JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF8
+  - java -version
+
+install: true
+
+before_script:
+  - (while sleep 240; do echo "[seal] $SEAL_LEG still running $(date -u +%T)"; done) &
+
+script:
+  - ./gradlew --no-daemon --console=plain -s --continue --init-script ci/seal-init.gradle $TEST_TASKS
+  - cat build/seal-test-report.txt

@@ -1,0 +1,77 @@
+// Seal CI init script, shared by .travis.yml (tests) and .github/workflows/seal-build.yml (jar).
+// - Turns off the non-test gates: error-prone (compiler plugin), checkstyle, nohttp, jacoco,
+//   the Android API (animal-sniffer) and multi-release jar checks. None of them execute code
+//   or change the jar contents.
+// - Caps parallel test forks for the 2-CPU CI hosts (modules ask for 8 forks x 1.5g heap).
+// - Adds per-JDK legs test8/test11/test17/test21 to :pkix and :util, built like prov's own
+//   test8 task (same AllTest* suite, run on the BC_JDK<N> toolchain against the module jar).
+//   bc-java 1.87 defines per-JDK legs only for prov and tls; the jar targets Java 8 and the
+//   CVE fix lands in pkix, so the pkix suite (and the util module it builds on) runs on every
+//   supported JDK.
+// - Prints every test result, and appends a per-task summary plus every skipped test to
+//   build/seal-test-report.txt, which the CI job prints as its last output.
+def gateTask = { String n ->
+    n.startsWith('checkstyle') || n.startsWith('nohttp') || n.startsWith('jacoco') ||
+        n == 'androidApiCheck' || n == 'multiReleaseCheck'
+}
+
+gradle.allprojects { p ->
+    p.afterEvaluate {
+        if (p.path in [':pkix', ':util']) {
+            [8: '1.8', 11: '11', 17: '17', 21: '21'].each { v, prefix ->
+                if (System.getenv("BC_JDK${v}") != null && p.tasks.findByName("test${v}") == null) {
+                    p.tasks.register("test${v}", Test) { t ->
+                        t.dependsOn p.tasks.named('jar')
+                        t.testClassesDirs = p.sourceSets.test.output.classesDirs
+                        t.classpath = p.sourceSets.test.runtimeClasspath + p.files(p.tasks.named('jar').flatMap { it.archiveFile })
+                        t.forkEvery = 1
+                        t.maxHeapSize = '1536m'
+                        t.javaLauncher = p.javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(v) }
+                        t.jvmArgs = ["-Dtest.java.version.prefix=${prefix}"]
+                        t.filter {
+                            includeTestsMatching 'AllTest*'
+                            excludeTestsMatching '*$*'
+                        }
+                    }
+                }
+            }
+        }
+
+        p.tasks.withType(JavaCompile).configureEach { c ->
+            def ep = c.options.extensions.findByName('errorprone')
+            if (ep != null) {
+                ep.enabled = false
+            }
+        }
+        p.tasks.matching { gateTask(it.name) }.configureEach { it.enabled = false }
+        p.tasks.withType(Test).configureEach { t ->
+            t.maxParallelForks = Math.min(t.maxParallelForks, 2)
+            def jac = t.extensions.findByName('jacoco')
+            if (jac != null) {
+                jac.enabled = false
+            }
+            t.testLogging {
+                showStandardStreams = false
+                events 'passed', 'skipped', 'failed'
+                exceptionFormat 'full'
+            }
+            def path = t.path
+            def rf = p.rootProject.file('build/seal-test-report.txt')
+            t.afterTest { desc, result ->
+                if (result.resultType == TestResult.ResultType.SKIPPED) {
+                    rf.parentFile.mkdirs()
+                    rf << "SKIPPED ${path} ${desc.className} > ${desc.name}: skipped by the test itself (JUnit assumption/@Ignore)\n"
+                }
+            }
+            t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                    def jvm = t.javaLauncher.isPresent() ? t.javaLauncher.get().metadata.languageVersion : JavaVersion.current()
+                    def line = "TEST SUMMARY ${path} (Java ${jvm}): ${result.resultType} (${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped)"
+                    println(line)
+                    rf.parentFile.mkdirs()
+                    rf << line + "\n"
+                }
+            }
+        }
+    }
+}
